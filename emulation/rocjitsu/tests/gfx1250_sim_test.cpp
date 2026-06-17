@@ -51,6 +51,7 @@ RJ_DIAGNOSTIC_POP
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -91,6 +92,7 @@ constexpr uint32_t kGfx1250LdsSizeKb = 160;
 constexpr uint32_t kSdmaOpCopy = 1;
 constexpr uint32_t kSdmaOpFence = 5;
 constexpr uint32_t kSdmaOpPollRegmem = 8;
+constexpr uint32_t kSdmaOpGcr = 17;
 constexpr uint32_t kSdmaSubopCopyLinear = 0;
 constexpr uint32_t kSdmaSubopFence64 = 2;
 constexpr uint32_t kSdmaSubopPollMem64 = 5;
@@ -644,7 +646,7 @@ TEST(Gfx1250ConfigTest, ConfigLoadsTopology) {
   EXPECT_EQ(cu->config().lds_size_kb, kGfx1250LdsSizeKb);
   EXPECT_EQ(soc->xcd(0)->command_processor()->vgpr_granularity(), kGfx1250VgprEncodingGranule);
   EXPECT_EQ(soc->xcd(0)->command_processor()->sdma_packet_dialect(),
-            amdgpu::SdmaPacketDialect::Gfx11Plus);
+            amdgpu::SdmaPacketDialect::Gfx1250);
 }
 
 TEST(Gfx1250SdmaTest, PollMem64WaitsForFull64BitCondition) {
@@ -687,6 +689,51 @@ TEST(Gfx1250SdmaTest, Fence64WritesFull64BitValue) {
   ASSERT_TRUE(sim.engine->step());
   EXPECT_EQ(queue.read_idx(), 5u * sizeof(uint32_t));
   EXPECT_EQ(std::atomic_ref<uint64_t>(value).load(std::memory_order_acquire), kFenceValue);
+}
+
+// A wrong GCR packet size silently desyncs the SDMA ring read pointer and
+// corrupts the following packet. Emit OP_GCR followed by a 32-bit FENCE and
+// assert both the read pointer advance and that the FENCE decoded at the right
+// boundary (its sentinel lands). gfx11/12 GCR is 5 dwords; gfx1250 is 6.
+TEST(Gfx1250SdmaTest, GcrPacketSizeMatchesDialectAndKeepsRingInSync) {
+  constexpr uint32_t kGcrLegacySize = 5;
+  constexpr uint32_t kGcrGfx1250Size = 6;
+  constexpr uint32_t kFenceSize = 4;
+  constexpr uint32_t kFenceSentinel = 0xC0FFEE11u;
+  // GL2 invalidate control bit position differs by dialect; setting it exercises
+  // a realistic invalidate GCR but does not affect the decoded packet size.
+  constexpr uint32_t kLegacyGl2InvControlDw = 2;
+  constexpr uint32_t kLegacyGl2InvBit = 1u << 30;
+  constexpr uint32_t kGfx1250Gl2InvControlDw = 3;
+  constexpr uint32_t kGfx1250Gl2InvBit = 1u << 14;
+
+  auto run_dialect = [kFenceSentinel](amdgpu::SdmaPacketDialect dialect, uint32_t gcr_size,
+                                      uint32_t control_dw, uint32_t control_bit) {
+    Gfx1250Sim sim;
+    sim.cp()->set_sdma_packet_dialect(dialect);
+    HostSdmaQueueForTest queue(sim);
+    alignas(8) uint32_t fence_value = 0;
+
+    auto *packet = queue.ring();
+    packet[0] = kSdmaOpGcr;
+    packet[control_dw] = control_bit;
+
+    uint32_t *fence = packet + gcr_size;
+    fence[0] = kSdmaOpFence; // 32-bit fence (sub_op 0).
+    write_sdma_qword_address(fence, 1, 2, &fence_value);
+    fence[3] = kFenceSentinel;
+
+    queue.submit(gcr_size + kFenceSize);
+    ASSERT_TRUE(sim.engine->step());
+    EXPECT_EQ(queue.read_idx(), (gcr_size + kFenceSize) * sizeof(uint32_t));
+    EXPECT_EQ(std::atomic_ref<uint32_t>(fence_value).load(std::memory_order_acquire),
+              kFenceSentinel);
+  };
+
+  run_dialect(amdgpu::SdmaPacketDialect::Gfx11Plus, kGcrLegacySize, kLegacyGl2InvControlDw,
+              kLegacyGl2InvBit);
+  run_dialect(amdgpu::SdmaPacketDialect::Gfx1250, kGcrGfx1250Size, kGfx1250Gl2InvControlDw,
+              kGfx1250Gl2InvBit);
 }
 
 TEST(Gfx1250SdmaTest, CopyWaitSignalResolvesTranslatedAddresses) {
@@ -3299,6 +3346,64 @@ TEST(Gfx1250SimulationTest, PartialWorkgroupMasksTailWaveExec) {
   std::sort(exec_masks.begin(), exec_masks.end());
   const std::vector<uint64_t> expected{1ULL, 0xFFFFFFFFULL};
   EXPECT_EQ(exec_masks, expected);
+}
+
+// Count the distinct workgroup ids across all wavefronts activated for the
+// (single) dispatch. dispatched_count() counts dispatch packets, not
+// workgroups, so it cannot observe the rounding; wavefront wg_ids can.
+uint32_t count_dispatched_workgroups(Gfx1250Sim &sim) {
+  std::set<uint32_t> wg_ids;
+  for (uint32_t se_idx = 0; se_idx < sim.xcd()->num_shader_engines(); ++se_idx) {
+    auto *se = sim.xcd()->shader_engine(se_idx);
+    for (uint32_t cu_idx = 0; cu_idx < se->num_compute_units(); ++cu_idx) {
+      auto *cu = se->compute_unit(cu_idx);
+      for (uint32_t wf_idx = 0; wf_idx < cu->num_wf_slots(); ++wf_idx) {
+        auto *wf = cu->wf(wf_idx);
+        if (wf && wf->sgpr_alloc().count > 0)
+          wg_ids.insert(wf->wg_id());
+      }
+    }
+  }
+  return static_cast<uint32_t>(wg_ids.size());
+}
+
+// The grid-to-workgroup count must round up: a partial final workgroup still
+// counts. With grid_size_x=65 and workgroup_size_x=32, HW dispatches 3 WGs
+// (ceil(65/32)); the old floor division dropped the tail WG and dispatched 2.
+TEST(Gfx1250SimulationTest, PartialFinalWorkgroupRoundsUpDispatchCount) {
+  Gfx1250Sim sim;
+  const uint32_t code[] = {S_ENDPGM_GFX12};
+  uint64_t kernel_object = sim.write_kernel(0x10000, code, std::size(code));
+
+  test::AqlQueue queue(sim.memory, sim.cp());
+  queue.dispatch(kernel_object, /*grid_size_x=*/65, /*workgroup_size_x=*/32);
+  step_until_xcd_halted(sim);
+
+  EXPECT_EQ(count_dispatched_workgroups(sim), 3u);
+}
+
+// Same rounding rule in 2D: grid 65x33 with workgroups 32x16 dispatches
+// ceil(65/32) * ceil(33/16) = 3 * 3 = 9 workgroups, not floor's 2 * 2 = 4.
+TEST(Gfx1250SimulationTest, PartialFinalWorkgroupRoundsUpDispatchCount2D) {
+  Gfx1250Sim sim;
+  const uint32_t code[] = {S_ENDPGM_GFX12};
+  uint64_t kernel_object = sim.write_kernel(0x10000, code, std::size(code));
+
+  test::AqlQueue queue(sim.memory, sim.cp());
+  hsa_kernel_dispatch_packet_t pkt{};
+  pkt.header = HSA_PACKET_TYPE_KERNEL_DISPATCH;
+  pkt.setup = 2; // 2D grid.
+  pkt.workgroup_size_x = 32;
+  pkt.workgroup_size_y = 16;
+  pkt.workgroup_size_z = 1;
+  pkt.grid_size_x = 65;
+  pkt.grid_size_y = 33;
+  pkt.grid_size_z = 1;
+  pkt.kernel_object = kernel_object;
+  queue.submit(pkt);
+  step_until_xcd_halted(sim);
+
+  EXPECT_EQ(count_dispatched_workgroups(sim), 9u);
 }
 
 TEST(Gfx1250SimulationTest, DispatchPreloadsKernargDwordsIntoUserSgprs) {
