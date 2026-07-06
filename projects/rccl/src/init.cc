@@ -1630,7 +1630,8 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   allXgmi = true;
   hasPeerAccess = true;
 
-  if (cudaGetDeviceCount(&localDevCount) != cudaSuccess) localDevCount = 0;
+  if (CUDACLEARERROR(cudaGetDeviceCount(&localDevCount)) != cudaSuccess)
+    localDevCount = 0;
 
   // Check that all the GPUs have peer access to one another and are XGMI connected
   for (int i = 0; i < nranks && hasPeerAccess; i++) {

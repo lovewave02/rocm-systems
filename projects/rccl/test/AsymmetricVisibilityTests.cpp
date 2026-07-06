@@ -49,8 +49,8 @@ constexpr const char* kEnvUid = "RCCL_ASYM_UID"; // hex-encoded ncclUniqueId
 constexpr int kNumRanks = 2;
 
 // Worker process exit codes; distinct values so the orchestrator failure log
-// identifies which step failed. Values start at 2 to avoid colliding with the
-// exit code 1 that gtest itself returns on an assertion failure.
+// identifies which step failed. Non-zero codes start at 2 to avoid colliding
+// with the exit code 1 that gtest itself returns on an assertion failure.
 enum WorkerStatus {
   kOk = 0,
   kSetDeviceFailed = 2,
@@ -130,7 +130,9 @@ int runWorker(int rank, int localDev, const ncclUniqueId& id) {
   }
 
   const float value = static_cast<float>(rank + 1);
-  hipMemcpy(sendbuf, &value, sizeof(float), hipMemcpyHostToDevice);
+  if (hipMemcpy(sendbuf, &value, sizeof(float), hipMemcpyHostToDevice) !=
+        hipSuccess && !rc)
+    rc = kHipSetupFailed;
 
   nres = ncclAllReduce(sendbuf, recvbuf, 1, ncclFloat32, ncclSum, comm, stream);
   if (nres != ncclSuccess) {
@@ -139,21 +141,26 @@ int runWorker(int rank, int localDev, const ncclUniqueId& id) {
     if (!rc) rc = kAllReduceFailed;
   }
 
-  if (!rc && hipStreamSynchronize(stream) != hipSuccess) {
+  if (hipStreamSynchronize(stream) != hipSuccess && !rc) {
     fprintf(stderr, "[asym rank%d] hipStreamSynchronize failed\n", rank);
     rc = kSyncFailed;
   }
 
   if (!rc) {
     float result = 0.0f;
-    hipMemcpy(&result, recvbuf, sizeof(float), hipMemcpyDeviceToHost);
-    const float expected =
-      static_cast<float>(kNumRanks) * (kNumRanks + 1) / 2.0f;
-    if (result != expected) {
-      fprintf(stderr,
-              "[asym rank%d] wrong AllReduce result %.1f (expected %.1f)\n",
-              rank, result, expected);
-      rc = kWrongResult;
+    if (hipMemcpy(&result, recvbuf, sizeof(float), hipMemcpyDeviceToHost) !=
+        hipSuccess) {
+      fprintf(stderr, "[asym rank%d] result copy back to host failed\n", rank);
+      rc = kHipSetupFailed;
+    } else {
+      const float expected =
+        static_cast<float>(kNumRanks) * (kNumRanks + 1) / 2.0f;
+      if (result != expected) {
+        fprintf(stderr,
+                "[asym rank%d] wrong AllReduce result %.1f (expected %.1f)\n",
+                rank, result, expected);
+        rc = kWrongResult;
+      }
     }
   }
 
@@ -208,8 +215,10 @@ TEST(AsymmetricVisibilityWorker, Run) {
   ncclUniqueId id;
   ASSERT_TRUE(fromHex(uidEnv, id)) << "malformed ncclUniqueId in environment";
 
-  ASSERT_EQ(runWorker(rank, atoi(devEnv), id), kOk)
-    << "asymmetric-visibility worker rank " << rank << " failed";
+  // Exit with the step-specific WorkerStatus so the orchestrator's WEXITSTATUS
+  // pinpoints the failing step instead of gtest's generic code.
+  const int rc = runWorker(rank, atoi(devEnv), id);
+  if (rc != kOk) _exit(rc);
 }
 
 // Orchestrator: reproduces the ROCM-27034 asymmetric topology with two workers,
