@@ -13,7 +13,38 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import common as _common_mod
 from common import ROOT
+
+# ---------------------------------------------------------------------------
+# GPU availability – cached once per session to avoid repeated rocminfo calls.
+# ---------------------------------------------------------------------------
+
+_GPU_AVAILABLE: bool | None = None
+
+
+def _is_gpu_available() -> bool:
+    """Return True if a supported GPU is detected via rocminfo.
+
+    The result is cached after the first call so that rocminfo is only run once
+    per test session.  When rocminfo crashes (e.g. with SIGSEGV) or is absent,
+    ``gpu_soc()`` returns empty strings and this function returns False.
+    """
+    global _GPU_AVAILABLE
+    if _GPU_AVAILABLE is None:
+        arch, _ = _common_mod.gpu_soc()
+        _GPU_AVAILABLE = bool(arch)
+    return _GPU_AVAILABLE
+
+
+# Profile-mode options that bypass hardware detection in rocprof-compute
+# (i.e. rocminfo is never called when any of these appears in the command).
+# Tests using only these options can succeed even without working GPU hardware.
+_HARDWARE_FREE_PROFILE_OPTS: frozenset[str] = frozenset([
+    "--list-metrics",
+    "--list-blocks",
+    "--specs",
+])
 
 # Determine script path
 rocprof_compute_script_path = Path(ROOT) / "src/rocprof-compute"
@@ -266,6 +297,16 @@ def binary_handler_profile_rocprof_compute(request):
         # Skip test if multiple ranks are requested but mpirun is not available
         if num_ranks > 1 and shutil.which("mpirun") is None:
             pytest.skip(f"mpirun not found, skipping {request.node.name}")
+
+        # Skip GPU-dependent tests when rocminfo is unavailable or crashing.
+        # Hardware-free options (--list-metrics, --list-blocks, --specs) bypass
+        # rocminfo inside rocprof-compute, so tests using only those options
+        # can succeed without working GPU hardware and must NOT be skipped.
+        if check_success and not _is_gpu_available():
+            if not _HARDWARE_FREE_PROFILE_OPTS.intersection(options):
+                pytest.skip(
+                    "No supported GPU detected (rocminfo unavailable or crashing)"
+                )
 
         if request.config.getoption("--rocprofiler-sdk-tool-path"):
             options.extend(

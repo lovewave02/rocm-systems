@@ -287,6 +287,18 @@ def skip_unsupported_pc_sampling_soc(is_stochastic=False):
         pytest.skip(f"PC sampling is not supported on {soc}")
 
 
+def require_gpu():
+    """Skip the current test if no supported GPU is detected.
+
+    Handles cases where ``rocminfo`` is unavailable or terminates abnormally
+    (e.g. SIGSEGV on some hardware), which cause ``gpu_soc()`` to return empty
+    strings.
+    """
+    arch, _ = gpu_soc()
+    if not arch:
+        pytest.skip("No supported GPU detected (rocminfo unavailable or not working)")
+
+
 def require_pc_sampling_gpu(is_stochastic=False):
     """Skip the test unless a GPU that supports the selected PC sampling mode is
     present."""
