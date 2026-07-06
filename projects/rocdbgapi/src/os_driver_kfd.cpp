@@ -1443,6 +1443,7 @@ kfd_driver_t::kfd_agent_snapshot (kfd_dbg_device_info_entry *agents_infos,
     = static_cast<uint32_t> (sizeof (kfd_dbg_device_info_entry));
 
   int err = kfd_dbg_trap_ioctl (KFD_IOC_DBG_TRAP_GET_DEVICE_SNAPSHOT, &args);
+  printf("kfd_driver_t::kfd_agent_snapshot() Requested size %ld, returned %d\n", sizeof (kfd_dbg_device_info_entry), args.device_snapshot.entry_size);
   if (err == -ESRCH)
     return AMD_DBGAPI_STATUS_ERROR_PROCESS_EXITED;
   else if (args.device_snapshot.entry_size
