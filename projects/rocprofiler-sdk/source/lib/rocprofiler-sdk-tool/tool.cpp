@@ -717,15 +717,14 @@ kernel_rename_callback(rocprofiler_callback_tracing_record_t record,
             return std::string_view{*common::get_string_entry(_hash_v)};
         };
 
-        if(record.operation == ROCPROFILER_MARKER_CORE_RANGE_API_ID_roctxMarkA &&
-           record.phase == ROCPROFILER_CALLBACK_PHASE_EXIT && marker_data->args.roctxMarkA.message)
-        {
-            thread_dispatch_rename->emplace(tool_metadata->add_kernel_rename_val(
-                add_message(marker_data->args.roctxMarkA.message), record.correlation_id.internal));
-        }
-        else if(record.operation == ROCPROFILER_MARKER_CORE_RANGE_API_ID_roctxThreadRangeA &&
-                record.phase == ROCPROFILER_CALLBACK_PHASE_ENTER &&
-                marker_data->args.roctxThreadRangeA.message)
+        // NOTE: roctxMarkA (roctxMark) is an instantaneous event, not a range. It has no
+        // matching "pop", so it must not push onto the kernel-rename stack: doing so would
+        // leak a rename that relabels every subsequent kernel dispatched on this thread.
+        // Kernel renaming is a range concept and is driven solely by roctxThreadRangeA
+        // (roctxRangePush/roctxRangePop).
+        if(record.operation == ROCPROFILER_MARKER_CORE_RANGE_API_ID_roctxThreadRangeA &&
+           record.phase == ROCPROFILER_CALLBACK_PHASE_ENTER &&
+           marker_data->args.roctxThreadRangeA.message)
         {
             thread_dispatch_rename->emplace(tool_metadata->add_kernel_rename_val(
                 add_message(marker_data->args.roctxThreadRangeA.message),
@@ -2974,9 +2973,10 @@ tool_init(rocprofiler_client_finalize_t fini_func, void* tool_data)
         if(!defer_counter_start) start_context(counter_collection_ctx, "SPM counter collection");
     }
 
-    auto rename_ctx            = rocprofiler_context_id_t{0};
-    auto marker_core_api_kinds = std::array<rocprofiler_tracing_operation_t, 2>{
-        ROCPROFILER_MARKER_CORE_RANGE_API_ID_roctxMarkA,
+    auto rename_ctx = rocprofiler_context_id_t{0};
+    // Kernel renaming is driven only by roctxRangePush/roctxRangePop (roctxThreadRangeA).
+    // roctxMarkA is an instantaneous mark and intentionally excluded (see kernel_rename_callback).
+    auto marker_core_api_kinds = std::array<rocprofiler_tracing_operation_t, 1>{
         ROCPROFILER_MARKER_CORE_RANGE_API_ID_roctxThreadRangeA,
     };
 
